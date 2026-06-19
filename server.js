@@ -1,74 +1,90 @@
 const express = require("express");
 const path = require("path");
-const { Pool } = require("pg");
+const os = require("os");
+const fs = require("fs");
 const { WEEKS } = require("./data");
 
 const app = express();
 app.use(express.json());
 app.use(express.static(path.join(__dirname, "public")));
 
-const pool = new Pool({
-  connectionString: process.env.DATABASE_URL,
-  ssl: { rejectUnauthorized: false },
-});
+const USE_PG = !!process.env.DATABASE_URL;
 
-async function q(sql, params = []) {
-  const { rows } = await pool.query(sql, params);
-  return rows;
-}
-async function q1(sql, params = []) {
-  const { rows } = await pool.query(sql, params);
-  return rows[0] || null;
+// ---------- DB abstraction (Postgres or SQLite) ----------
+let q, q1;
+
+if (USE_PG) {
+  const { Pool } = require("pg");
+  const pool = new Pool({ connectionString: process.env.DATABASE_URL, ssl: { rejectUnauthorized: false } });
+  q  = async (sql, p=[]) => { const { rows } = await pool.query(sql, p); return rows; };
+  q1 = async (sql, p=[]) => { const { rows } = await pool.query(sql, p); return rows[0] || null; };
+  console.log("🐘 Using Neon Postgres");
+} else {
+  const Database = require("better-sqlite3");
+  const dir = path.join(os.homedir(), ".dsa-trainer");
+  try { fs.mkdirSync(dir, { recursive: true }); } catch {}
+  const dbPath = path.join(dir, "dsa.db");
+  const db = new Database(dbPath);
+  db.pragma("journal_mode = DELETE");
+  db.pragma("synchronous = NORMAL");
+  // Translate $1,$2 placeholders → ? for SQLite, multi-statement → exec
+  const toSqlite = (sql) => sql.replace(/\$\d+/g, "?");
+  q  = async (sql, p=[]) => {
+    if (p.length === 0 && sql.trim().split(";").filter(s=>s.trim()).length > 1) { db.exec(sql); return []; }
+    return db.prepare(toSqlite(sql)).all(...p);
+  };
+  q1 = async (sql, p=[]) => db.prepare(toSqlite(sql)).get(...p) || null;
+  console.log(`🗄️  Using SQLite: ${dbPath}`);
 }
 
 // ---------- Schema ----------
 async function initSchema() {
-  await pool.query(`
+  const schema = USE_PG ? `
     CREATE TABLE IF NOT EXISTS problems (
-      id TEXT PRIMARY KEY,
-      week INTEGER, day INTEGER, idx INTEGER,
+      id TEXT PRIMARY KEY, week INTEGER, day INTEGER, idx INTEGER,
       title TEXT, slug TEXT, diff TEXT, pattern TEXT,
       hints TEXT, day_label TEXT, day_note TEXT, week_topic TEXT
     );
     CREATE TABLE IF NOT EXISTS attempts (
-      problem_id TEXT PRIMARY KEY,
-      solved INTEGER DEFAULT 0,
+      problem_id TEXT PRIMARY KEY, solved INTEGER DEFAULT 0,
       note TEXT, solved_at TIMESTAMPTZ
     );
-    CREATE TABLE IF NOT EXISTS daily_log (
-      day TEXT PRIMARY KEY, count INTEGER DEFAULT 0
+    CREATE TABLE IF NOT EXISTS daily_log (day TEXT PRIMARY KEY, count INTEGER DEFAULT 0);
+    CREATE TABLE IF NOT EXISTS user_stats (k TEXT PRIMARY KEY, v TEXT);
+    CREATE TABLE IF NOT EXISTS badges (code TEXT PRIMARY KEY, earned_at TIMESTAMPTZ);
+  ` : `
+    CREATE TABLE IF NOT EXISTS problems (
+      id TEXT PRIMARY KEY, week INTEGER, day INTEGER, idx INTEGER,
+      title TEXT, slug TEXT, diff TEXT, pattern TEXT,
+      hints TEXT, day_label TEXT, day_note TEXT, week_topic TEXT
     );
-    CREATE TABLE IF NOT EXISTS user_stats (
-      k TEXT PRIMARY KEY, v TEXT
+    CREATE TABLE IF NOT EXISTS attempts (
+      problem_id TEXT PRIMARY KEY, solved INTEGER DEFAULT 0,
+      note TEXT, solved_at TEXT
     );
-    CREATE TABLE IF NOT EXISTS badges (
-      code TEXT PRIMARY KEY, earned_at TIMESTAMPTZ
-    );
-  `);
+    CREATE TABLE IF NOT EXISTS daily_log (day TEXT PRIMARY KEY, count INTEGER DEFAULT 0);
+    CREATE TABLE IF NOT EXISTS user_stats (k TEXT PRIMARY KEY, v TEXT);
+    CREATE TABLE IF NOT EXISTS badges (code TEXT PRIMARY KEY, earned_at TEXT);
+  `;
+  await q(schema);
 }
 
 // ---------- Seed problems (idempotent) ----------
 async function seed() {
   const existing = await q1("SELECT COUNT(*) c FROM problems");
   if (parseInt(existing.c) > 0) return;
-  const client = await pool.connect();
-  try {
-    await client.query("BEGIN");
-    for (const [wi, wk] of WEEKS.entries()) {
-      for (const [di, day] of wk.days.entries()) {
-        for (const [qi, qp] of day.q.entries()) {
-          await client.query(
-            `INSERT INTO problems (id,week,day,idx,title,slug,diff,pattern,hints,day_label,day_note,week_topic)
-             VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12) ON CONFLICT DO NOTHING`,
-            [`${wi}-${di}-${qi}`, wi, di, qi, qp.title, qp.slug, qp.diff, qp.pattern,
-             JSON.stringify(qp.hints), day.d, day.n || "", `${wk.t} — ${wk.topic}`]
-          );
-        }
+  for (const [wi, wk] of WEEKS.entries()) {
+    for (const [di, day] of wk.days.entries()) {
+      for (const [qi, qp] of day.q.entries()) {
+        await q(
+          `INSERT INTO problems (id,week,day,idx,title,slug,diff,pattern,hints,day_label,day_note,week_topic)
+           VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12) ON CONFLICT DO NOTHING`,
+          [`${wi}-${di}-${qi}`, wi, di, qi, qp.title, qp.slug, qp.diff, qp.pattern,
+           JSON.stringify(qp.hints), day.d, day.n || "", `${wk.t} — ${wk.topic}`]
+        );
       }
     }
-    await client.query("COMMIT");
-  } catch (e) { await client.query("ROLLBACK"); throw e; }
-  finally { client.release(); }
+  }
 }
 
 async function getStat(k, def) {
@@ -76,10 +92,7 @@ async function getStat(k, def) {
   return r ? r.v : def;
 }
 async function setStat(k, v) {
-  await pool.query(
-    "INSERT INTO user_stats(k,v) VALUES($1,$2) ON CONFLICT(k) DO UPDATE SET v=EXCLUDED.v",
-    [k, String(v)]
-  );
+  await q("INSERT INTO user_stats(k,v) VALUES($1,$2) ON CONFLICT(k) DO UPDATE SET v=EXCLUDED.v", [k, String(v)]);
 }
 function today() { return new Date().toISOString().slice(0, 10); }
 
@@ -141,7 +154,7 @@ async function checkBadges(s) {
   const newly = [];
   const grant = async (code) => {
     if (!earned.has(code)) {
-      await pool.query("INSERT INTO badges(code,earned_at) VALUES($1,$2) ON CONFLICT DO NOTHING", [code, new Date().toISOString()]);
+      await q("INSERT INTO badges(code,earned_at) VALUES($1,$2) ON CONFLICT DO NOTHING", [code, new Date().toISOString()]);
       newly.push(code);
     }
   };
@@ -224,13 +237,13 @@ app.post("/api/toggle", async (req, res) => {
     const t = today();
     let justSolved = false;
     if (cur && parseInt(cur.solved)) {
-      await pool.query("UPDATE attempts SET solved=0, solved_at=NULL WHERE problem_id=$1", [id]);
-      await pool.query("UPDATE daily_log SET count=GREATEST(0,count-1) WHERE day=$1", [t]);
+      await q("UPDATE attempts SET solved=0, solved_at=NULL WHERE problem_id=$1", [id]);
+      await q("UPDATE daily_log SET count=GREATEST(0,count-1) WHERE day=$1", [t]);
     } else {
       const now = new Date().toISOString();
-      if (cur) await pool.query("UPDATE attempts SET solved=1, solved_at=$1 WHERE problem_id=$2", [now, id]);
-      else await pool.query("INSERT INTO attempts(problem_id,solved,solved_at) VALUES($1,1,$2)", [id, now]);
-      await pool.query("INSERT INTO daily_log(day,count) VALUES($1,1) ON CONFLICT(day) DO UPDATE SET count=daily_log.count+1", [t]);
+      if (cur) await q("UPDATE attempts SET solved=1, solved_at=$1 WHERE problem_id=$2", [now, id]);
+      else await q("INSERT INTO attempts(problem_id,solved,solved_at) VALUES($1,1,$2)", [id, now]);
+      await q("INSERT INTO daily_log(day,count) VALUES($1,1) ON CONFLICT(day) DO UPDATE SET count=daily_log.count+1", [t]);
       justSolved = true;
     }
     const stats = await computeStats();
@@ -243,8 +256,8 @@ app.post("/api/note", async (req, res) => {
   try {
     const { id, note } = req.body;
     const cur = await q1("SELECT problem_id FROM attempts WHERE problem_id=$1", [id]);
-    if (cur) await pool.query("UPDATE attempts SET note=$1 WHERE problem_id=$2", [note, id]);
-    else await pool.query("INSERT INTO attempts(problem_id,solved,note) VALUES($1,0,$2)", [id, note]);
+    if (cur) await q("UPDATE attempts SET note=$1 WHERE problem_id=$2", [note, id]);
+    else await q("INSERT INTO attempts(problem_id,solved,note) VALUES($1,0,$2)", [id, note]);
     res.json({ ok: true });
   } catch (e) { res.status(500).json({ error: e.message }); }
 });
