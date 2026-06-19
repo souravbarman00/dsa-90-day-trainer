@@ -1,0 +1,14 @@
+{
+  "name": "dsa-90-day-trainer",
+  "version": "1.0.0",
+  "description": "Motivating DSA trainer (Striver A2Z) with SQLite, hints, animations, XP & badges",
+  "main": "server.js",
+  "scripts": {
+    "start": "node server.js",
+    "seed": "node seed.js"
+  },
+  "dependencies": {
+    "better-sqlite3": "^11.3.0",
+    "express": "^4.19.2"
+  }
+}

@@ -1,0 +1,342 @@
+
+/* ===== IndexedDB storage (the local "database") ===== */
+const DB_NAME="dsa_trainer", STORE="kv";
+function idbOpen(){return new Promise((res,rej)=>{const r=indexedDB.open(DB_NAME,1);
+  r.onupgradeneeded=()=>{r.result.createObjectStore(STORE);};
+  r.onsuccess=()=>res(r.result);r.onerror=()=>rej(r.error);});}
+async function idbGet(key,def){try{const db=await idbOpen();return await new Promise((res)=>{
+  const tx=db.transaction(STORE,"readonly").objectStore(STORE).get(key);
+  tx.onsuccess=()=>res(tx.result===undefined?def:tx.result);tx.onerror=()=>res(def);});}
+  catch(e){const v=localStorage.getItem(DB_NAME+":"+key);return v?JSON.parse(v):def;}}
+async function idbSet(key,val){try{const db=await idbOpen();return await new Promise((res)=>{
+  const tx=db.transaction(STORE,"readwrite").objectStore(STORE).put(val,key);
+  tx.onsuccess=()=>res(true);tx.onerror=()=>res(false);});}
+  catch(e){localStorage.setItem(DB_NAME+":"+key,JSON.stringify(val));return true;}}
+
+/* state shape: { solved:{id:true}, notes:{id:str}, log:{date:count}, goal:int, badges:{code:iso} } */
+let STATE={solved:{},notes:{},log:{},goal:3,badges:{}};
+async function loadState(){const s=await idbGet("state",null);if(s)STATE=Object.assign(STATE,s);}
+async function saveState(){await idbSet("state",STATE);}
+function today(){return new Date().toISOString().slice(0,10);}
+
+/* ===== flatten plan + ids ===== */
+let ALL=[];WEEKS.forEach((wk,wi)=>wk.days.forEach((day,di)=>day.q.forEach((q,qi)=>{
+  q.id=wi+"-"+di+"-"+qi;ALL.push(q);})));
+const TOTAL=ALL.length;
+const XP={easy:10,med:25,hard:50};
+
+function levelFor(xp){let lvl=1,need=100,acc=0;
+  while(xp>=acc+need){acc+=need;lvl++;need=Math.round(need*1.35);}
+  return {level:lvl,into:xp-acc,need};}
+function streakValue(){let s=0;const d=new Date();
+  for(;;){const ds=d.toISOString().slice(0,10);if((STATE.log[ds]||0)>0){s++;d.setDate(d.getDate()-1);}else break;}
+  return s;}
+function computeStats(){
+  let xp=0;const byDiff={easy:0,med:0,hard:0};const totalsByDiff={easy:0,med:0,hard:0};
+  ALL.forEach(q=>{totalsByDiff[q.diff]++;if(STATE.solved[q.id]){xp+=XP[q.diff]||0;byDiff[q.diff]++;}});
+  const solved=Object.keys(STATE.solved).filter(k=>STATE.solved[k]).length;
+  const lv=levelFor(xp);
+  return {total:TOTAL,solved,xp,level:lv.level,levelInto:lv.into,levelNeed:lv.need,
+    streak:streakValue(),todayCount:STATE.log[today()]||0,goal:STATE.goal,byDiff,totalsByDiff};
+}
+
+const BADGE_DEFS=[
+  {code:"first_blood",name:"First Blood",desc:"Solve your first problem",emoji:"🩸"},
+  {code:"streak_3",name:"On a Roll",desc:"3-day streak",emoji:"🔥"},
+  {code:"streak_7",name:"Week Warrior",desc:"7-day streak",emoji:"⚔️"},
+  {code:"streak_30",name:"Unstoppable",desc:"30-day streak",emoji:"🚀"},
+  {code:"ten_club",name:"Double Digits",desc:"Solve 10 problems",emoji:"🔟"},
+  {code:"fifty_club",name:"Half Centurion",desc:"Solve 50 problems",emoji:"🏅"},
+  {code:"hundred_club",name:"Centurion",desc:"Solve 100 problems",emoji:"💯"},
+  {code:"hard_slayer",name:"Hard Slayer",desc:"Solve 5 Hard problems",emoji:"🐉"},
+  {code:"week_clear",name:"Topic Crusher",desc:"Clear an entire week",emoji:"🧱"},
+  {code:"goal_hit",name:"Goal Getter",desc:"Hit your daily goal",emoji:"🎯"},
+  {code:"level_5",name:"Rising Star",desc:"Reach level 5",emoji:"⭐"},
+  {code:"finisher",name:"A2Z Finisher",desc:"Complete the whole sheet",emoji:"👑"},
+];
+function checkBadges(){const s=computeStats();const newly=[];
+  const grant=c=>{if(!STATE.badges[c]){STATE.badges[c]=new Date().toISOString();newly.push(c);}};
+  if(s.solved>=1)grant("first_blood");
+  if(s.streak>=3)grant("streak_3"); if(s.streak>=7)grant("streak_7"); if(s.streak>=30)grant("streak_30");
+  if(s.solved>=10)grant("ten_club"); if(s.solved>=50)grant("fifty_club"); if(s.solved>=100)grant("hundred_club");
+  if(s.byDiff.hard>=5)grant("hard_slayer");
+  if(s.level>=5)grant("level_5");
+  if(s.todayCount>=s.goal&&s.goal>0)grant("goal_hit");
+  if(s.solved>=s.total)grant("finisher");
+  const weekClear=WEEKS.some((wk,wi)=>wk.days.every((d,di)=>d.q.every(q=>STATE.solved[q.id])));
+  if(weekClear)grant("week_clear");
+  return newly;}
+
+function generateQuote(s,justSolved){
+  const pct=s.total?Math.round(s.solved/s.total*100):0;
+  const pools={
+    fresh:["Every expert was once a beginner. Day one is still a day. Let's go, Sourav.",
+      "The first problem is the hardest to start. You're already here — that's the win.",
+      "Small steps, every night. Three months from now you'll thank tonight's you."],
+    grinding:[s.solved+" solved and climbing. Consistency beats intensity — keep showing up.",
+      "Level "+s.level+" and rising. The patterns are starting to click, aren't they?",
+      "You don't have to be great to start, but you have to start to be great. Next problem."],
+    streaking:["🔥 "+s.streak+"-day streak. Don't break the chain tonight — future you is watching.",
+      s.streak+" days straight. This is how fluency is built: one stubborn night at a time.",
+      "Momentum is a superpower. You've got it — now spend it on one more problem."],
+    closing:[pct+"% through the whole A2Z sheet. The summit is in sight, Sourav.",
+      "You're in the final stretch. The version of you that quits here doesn't exist anymore.",
+      s.solved+"/"+s.total+". Finish what you started — you've earned the right to be proud."],
+    celebrate:["🎉 Goal smashed for today. Rest is part of training — you earned it.",
+      "Daily goal hit. This is exactly what discipline looks like up close."],
+  };
+  let key="grinding";
+  if(justSolved&&s.todayCount>=s.goal&&s.goal>0)key="celebrate";
+  else if(pct>=70)key="closing"; else if(s.streak>=3)key="streaking"; else if(s.solved<3)key="fresh";
+  const p=pools[key];return p[Math.floor(Math.random()*p.length)];
+}
+
+/* ===== Animation engine ===== */
+const PATTERN_LABEL={binarySearch:"Binary Search — halving the search space",
+  twoPointer:"Two Pointers — converging from both ends",slidingWindow:"Sliding Window — expand & contract",
+  sorting:"Sorting — comparisons & swaps",array:"Array scan — single pass",hashing:"Hashing — O(1) map lookups",
+  linkedList:"Linked List — pointer manipulation",recursion:"Recursion — call stack unwinding",
+  backtracking:"Backtracking — choose / explore / undo",stack:"Stack — LIFO push & pop",
+  tree:"Tree traversal — depth-first descent",bst:"BST — ordered navigation",heap:"Heap — bubble up the priority",
+  graph:"Graph — BFS frontier expanding",dp:"DP — filling the table from subproblems",
+  greedy:"Greedy — best local choice each step",math:"Math — number transformation"};
+function roundRect(ctx,x,y,w,h,r){ctx.beginPath();ctx.moveTo(x+r,y);ctx.arcTo(x+w,y,x+w,y+h,r);
+  ctx.arcTo(x+w,y+h,x,y+h,r);ctx.arcTo(x,y+h,x,y,r);ctx.arcTo(x,y,x+w,y,r);ctx.closePath();}
+function cell(ctx,x,y,s,fill,stroke,txt,tcol,col){ctx.fillStyle=fill;roundRect(ctx,x,y,s,s,6);ctx.fill();
+  if(stroke){ctx.strokeStyle=stroke;ctx.lineWidth=2;ctx.stroke();}
+  if(txt!=null&&txt!==""){ctx.fillStyle=tcol||col.text;ctx.font="600 13px system-ui";ctx.textAlign="center";ctx.textBaseline="middle";ctx.fillText(txt,x+s/2,y+s/2);}}
+const DRAWERS={
+  _default(ctx,W,H,t,col){const n=8,s=30,gap=8,total=n*(s+gap)-gap,x0=(W-total)/2,y=H/2-s/2;const a=Math.floor(t*2)%n;
+    for(let i=0;i<n;i++){const x=x0+i*(s+gap);cell(ctx,x,y,s,i===a?col.accent:col.panel,col.border,i+1,i===a?"#fff":col.muted,col);}},
+  binarySearch(ctx,W,H,t,col){const n=12,s=26,gap=6,total=n*(s+gap)-gap,x0=(W-total)/2,y=H/2-10;const target=9;
+    const step=Math.floor(t*1.2)%5;let L=0,Hh=n-1;for(let k=0;k<step;k++){const m=(L+Hh)>>1;if(m<target)L=m+1;else if(m>target)Hh=m-1;else break;}
+    const lo=L,hi=Hh,mid=(lo+hi)>>1;
+    for(let i=0;i<n;i++){const x=x0+i*(s+gap);let f=col.panel,tc=col.muted;
+      if(i<lo||i>hi){f="#11161f";tc="#3a4a63";}if(i>=lo&&i<=hi){f=col.border;tc=col.text;}if(i===mid){f=col.accent;tc="#fff";}
+      if(i===target){ctx.fillStyle=col.acc2;roundRect(ctx,x-2,y-2,s+4,s+4,8);ctx.fill();}
+      cell(ctx,x,y,s,f,null,i,tc,col);}
+    ctx.fillStyle=col.muted;ctx.font="11px system-ui";ctx.textAlign="center";
+    ctx.fillText("lo",x0+lo*(s+gap)+s/2,y+s+16);ctx.fillText("hi",x0+hi*(s+gap)+s/2,y+s+16);
+    ctx.fillStyle=col.accent;ctx.fillText("mid",x0+mid*(s+gap)+s/2,y-12);},
+  twoPointer(ctx,W,H,t,col){const n=10,s=28,gap=7,total=n*(s+gap)-gap,x0=(W-total)/2,y=H/2-s/2;
+    const phase=(t*0.6)%1;const l=Math.round(phase*(n/2-0.5)),r=n-1-l;
+    for(let i=0;i<n;i++){const x=x0+i*(s+gap);let f=col.panel,tc=col.muted;if(i<l||i>r)f="#11161f";if(i===l||i===r){f=col.accent;tc="#fff";}
+      cell(ctx,x,y,s,f,col.border,i,tc,col);}
+    ctx.fillStyle=col.accent;ctx.font="600 12px system-ui";ctx.textAlign="center";
+    ctx.fillText("◄ L",x0+l*(s+gap)+s/2,y-12);ctx.fillText("R ►",x0+r*(s+gap)+s/2,y+s+18);},
+  slidingWindow(ctx,W,H,t,col){const n=11,s=26,gap=6,total=n*(s+gap)-gap,x0=(W-total)/2,y=H/2-s/2;const win=4;
+    const start=Math.floor((t*1.5)%(n-win+1));
+    for(let i=0;i<n;i++){const x=x0+i*(s+gap);const inW=i>=start&&i<start+win;cell(ctx,x,y,s,inW?col.accent:col.panel,col.border,i,inW?"#fff":col.muted,col);}
+    const wx=x0+start*(s+gap)-3,ww=win*(s+gap)-gap+6;ctx.strokeStyle=col.acc2;ctx.lineWidth=2.5;roundRect(ctx,wx,y-6,ww,s+12,9);ctx.stroke();
+    ctx.fillStyle=col.acc2;ctx.font="600 12px system-ui";ctx.textAlign="center";ctx.fillText("window",wx+ww/2,y-14);},
+  sorting(ctx,W,H,t,col){const n=14;const bw=(W*0.8)/n,x0=W*0.1,base=H-24;const heights=[40,90,55,120,70,150,30,100,80,60,135,45,110,75];
+    const j=Math.floor(t*4)%(n-1);for(let i=0;i<n;i++){const x=x0+i*bw,h=heights[i]*0.9;ctx.fillStyle=(i===j||i===j+1)?col.gold:col.accent;roundRect(ctx,x+2,base-h,bw-4,h,4);ctx.fill();}
+    ctx.fillStyle=col.muted;ctx.font="11px system-ui";ctx.textAlign="center";ctx.fillText("comparing adjacent bars",W/2,16);},
+  array(ctx,W,H,t,col){const n=10,s=28,gap=7,total=n*(s+gap)-gap,x0=(W-total)/2,y=H/2-s/2;const p=Math.floor(t*3)%n;
+    for(let i=0;i<n;i++){const x=x0+i*(s+gap);cell(ctx,x,y,s,i<=p?col.accent:col.panel,col.border,i,i<=p?"#fff":col.muted,col);}
+    ctx.fillStyle=col.accent;ctx.font="600 12px system-ui";ctx.textAlign="center";ctx.fillText("i",x0+p*(s+gap)+s/2,y-12);},
+  hashing(ctx,W,H,t,col){const keys=["a","b","c","d","e"],s=34,gap=10,total=keys.length*(s+gap)-gap,x0=(W-total)/2,y=H/2-s/2;
+    const hit=Math.floor(t*2)%keys.length;keys.forEach((k,i)=>{const x=x0+i*(s+gap);cell(ctx,x,y,s,i===hit?col.acc2:col.panel,col.border,k,i===hit?"#04231a":col.muted,col);});
+    ctx.fillStyle=col.muted;ctx.font="11px system-ui";ctx.textAlign="center";ctx.fillText("key → bucket  (O(1) lookup)",W/2,y-20);
+    ctx.fillStyle=col.acc2;ctx.fillText("lookup '"+keys[hit]+"' ✓",W/2,y+s+22);},
+  linkedList(ctx,W,H,t,col){const n=5,s=34,gap=42,total=n*s+(n-1)*gap,x0=(W-total)/2,y=H/2-s/2;const a=Math.floor(t*1.5)%n;
+    for(let i=0;i<n;i++){const x=x0+i*(s+gap);cell(ctx,x,y,s,i===a?col.accent:col.panel,col.border,i+1,i===a?"#fff":col.muted,col);
+      if(i<n-1){ctx.strokeStyle=col.muted;ctx.lineWidth=2;ctx.beginPath();ctx.moveTo(x+s,y+s/2);ctx.lineTo(x+s+gap-6,y+s/2);ctx.stroke();
+        ctx.beginPath();ctx.moveTo(x+s+gap-6,y+s/2);ctx.lineTo(x+s+gap-12,y+s/2-4);ctx.lineTo(x+s+gap-12,y+s/2+4);ctx.closePath();ctx.fillStyle=col.muted;ctx.fill();}}
+    ctx.fillStyle=col.muted;ctx.font="11px system-ui";ctx.textAlign="center";ctx.fillText("traversing next pointers → null",W/2,y+s+24);},
+  recursion(ctx,W,H,t,col){const depth=5;const phase=(t*0.8)%2,down=phase<1;const cur=down?Math.floor(phase*depth):Math.floor((2-phase)*depth);
+    for(let i=0;i<depth;i++){const w=160-i*22,x=(W-w)/2,y=20+i*32;ctx.fillStyle=i===cur?col.accent:col.panel;roundRect(ctx,x,y,w,26,7);ctx.fill();ctx.strokeStyle=col.border;ctx.stroke();
+      ctx.fillStyle=i===cur?"#fff":col.muted;ctx.font="11px system-ui";ctx.textAlign="center";ctx.textBaseline="middle";ctx.fillText("f("+(depth-i)+")",x+w/2,y+13);}
+    ctx.fillStyle=col.acc2;ctx.font="11px system-ui";ctx.fillText(down?"calling deeper ↓":"returning ↑",W/2,H-10);},
+  backtracking(ctx,W,H,t,col){const nodes=[{x:.5,y:.15},{x:.28,y:.45},{x:.72,y:.45},{x:.16,y:.8},{x:.4,y:.8},{x:.6,y:.8},{x:.84,y:.8}];
+    const edges=[[0,1],[0,2],[1,3],[1,4],[2,5],[2,6]];const order=[0,1,3,1,4,1,0,2,5,2,6,2,0];const cur=order[Math.floor(t*2.5)%order.length];
+    ctx.strokeStyle=col.border;ctx.lineWidth=2;edges.forEach(([a,b])=>{ctx.beginPath();ctx.moveTo(nodes[a].x*W,nodes[a].y*H);ctx.lineTo(nodes[b].x*W,nodes[b].y*H);ctx.stroke();});
+    nodes.forEach((nd,i)=>{ctx.beginPath();ctx.arc(nd.x*W,nd.y*H,16,0,7);ctx.fillStyle=i===cur?col.accent:col.panel;ctx.fill();ctx.strokeStyle=col.border;ctx.stroke();});
+    ctx.fillStyle=col.muted;ctx.font="11px system-ui";ctx.textAlign="center";ctx.fillText("DFS: choose → explore → undo",W/2,H-6);},
+  stack(ctx,W,H,t,col){const s=34,gap=6,maxN=5;const x=(W-90)/2,baseY=H-30;const phase=(t*1.2)%(maxN*2);const cnt=phase<maxN?Math.floor(phase)+1:maxN-Math.floor(phase-maxN);
+    for(let i=0;i<cnt;i++){const y=baseY-(i+1)*(s+gap);ctx.fillStyle=i===cnt-1?col.gold:col.accent;roundRect(ctx,x,y,90,s,7);ctx.fill();
+      ctx.fillStyle=i===cnt-1?"#3a2c00":"#fff";ctx.font="600 12px system-ui";ctx.textAlign="center";ctx.textBaseline="middle";ctx.fillText("#"+(i+1),x+45,y+s/2);}
+    ctx.fillStyle=col.muted;ctx.font="11px system-ui";ctx.fillText(phase<maxN?"push ↑":"pop ↓",x+45,baseY+18);},
+  tree(ctx,W,H,t,col){const nodes=[{x:.5,y:.15},{x:.27,y:.45},{x:.73,y:.45},{x:.15,y:.8},{x:.39,y:.8},{x:.61,y:.8},{x:.85,y:.8}];
+    const edges=[[0,1],[0,2],[1,3],[1,4],[2,5],[2,6]];const pre=[0,1,3,4,2,5,6];const cur=pre[Math.floor(t*2)%pre.length];
+    ctx.strokeStyle=col.border;ctx.lineWidth=2;edges.forEach(([a,b])=>{ctx.beginPath();ctx.moveTo(nodes[a].x*W,nodes[a].y*H);ctx.lineTo(nodes[b].x*W,nodes[b].y*H);ctx.stroke();});
+    nodes.forEach((nd,i)=>{ctx.beginPath();ctx.arc(nd.x*W,nd.y*H,17,0,7);ctx.fillStyle=i===cur?col.acc2:col.panel;ctx.fill();ctx.strokeStyle=col.border;ctx.stroke();
+      ctx.fillStyle=i===cur?"#04231a":col.muted;ctx.font="600 12px system-ui";ctx.textAlign="center";ctx.textBaseline="middle";ctx.fillText(i,nd.x*W,nd.y*H);});
+    ctx.fillStyle=col.muted;ctx.font="11px system-ui";ctx.fillText("depth-first traversal",W/2,H-6);},
+  bst(ctx,W,H,t,col){const nodes=[{x:.5,y:.15,v:8},{x:.27,y:.45,v:3},{x:.73,y:.45,v:12},{x:.15,y:.8,v:1},{x:.39,y:.8,v:6},{x:.85,y:.8,v:20}];
+    const edges=[[0,1],[0,2],[1,3],[1,4],[2,5]];const path=[0,2,5];const cur=path[Math.floor(t*1.3)%path.length];
+    ctx.strokeStyle=col.border;ctx.lineWidth=2;edges.forEach(([a,b])=>{ctx.beginPath();ctx.moveTo(nodes[a].x*W,nodes[a].y*H);ctx.lineTo(nodes[b].x*W,nodes[b].y*H);ctx.stroke();});
+    nodes.forEach((nd,i)=>{ctx.beginPath();ctx.arc(nd.x*W,nd.y*H,18,0,7);ctx.fillStyle=i===cur?col.accent:col.panel;ctx.fill();ctx.strokeStyle=col.border;ctx.stroke();
+      ctx.fillStyle=i===cur?"#fff":col.muted;ctx.font="600 12px system-ui";ctx.textAlign="center";ctx.textBaseline="middle";ctx.fillText(nd.v,nd.x*W,nd.y*H);});
+    ctx.fillStyle=col.muted;ctx.font="11px system-ui";ctx.fillText("search 20: go right when bigger",W/2,H-6);},
+  heap(ctx,W,H,t,col){const nodes=[{x:.5,y:.2,v:1},{x:.3,y:.55,v:3},{x:.7,y:.55,v:5},{x:.18,y:.88,v:8},{x:.42,y:.88,v:6}];
+    const edges=[[0,1],[0,2],[1,3],[1,4]];const bub=Math.floor(t*1.2)%4;ctx.strokeStyle=col.border;ctx.lineWidth=2;
+    edges.forEach(([a,b])=>{ctx.beginPath();ctx.moveTo(nodes[a].x*W,nodes[a].y*H);ctx.lineTo(nodes[b].x*W,nodes[b].y*H);ctx.stroke();});
+    nodes.forEach((nd,i)=>{ctx.beginPath();ctx.arc(nd.x*W,nd.y*H,17,0,7);ctx.fillStyle=(i===0)?col.gold:(i===bub?col.accent:col.panel);ctx.fill();ctx.strokeStyle=col.border;ctx.stroke();
+      ctx.fillStyle=i===0?"#3a2c00":(i===bub?"#fff":col.muted);ctx.font="600 12px system-ui";ctx.textAlign="center";ctx.textBaseline="middle";ctx.fillText(nd.v,nd.x*W,nd.y*H);});
+    ctx.fillStyle=col.muted;ctx.font="11px system-ui";ctx.textAlign="center";ctx.fillText("min at root — heap property",W/2,14);},
+  graph(ctx,W,H,t,col){const nodes=[{x:.2,y:.3},{x:.5,y:.2},{x:.8,y:.35},{x:.3,y:.7},{x:.65,y:.75}];
+    const edges=[[0,1],[1,2],[0,3],[1,4],[3,4]];const wave=Math.floor(t*1.2)%(nodes.length+1);ctx.strokeStyle=col.border;ctx.lineWidth=2;
+    edges.forEach(([a,b])=>{ctx.beginPath();ctx.moveTo(nodes[a].x*W,nodes[a].y*H);ctx.lineTo(nodes[b].x*W,nodes[b].y*H);ctx.stroke();});
+    nodes.forEach((nd,i)=>{const v=i<wave;ctx.beginPath();ctx.arc(nd.x*W,nd.y*H,17,0,7);ctx.fillStyle=v?col.accent:col.panel;ctx.fill();ctx.strokeStyle=col.border;ctx.stroke();
+      ctx.fillStyle=v?"#fff":col.muted;ctx.font="600 12px system-ui";ctx.textAlign="center";ctx.textBaseline="middle";ctx.fillText(i,nd.x*W,nd.y*H);});
+    ctx.fillStyle=col.muted;ctx.font="11px system-ui";ctx.fillText("BFS frontier expands outward",W/2,H-6);},
+  dp(ctx,W,H,t,col){const rows=4,cols=6,s=28,gap=5;const total=cols*(s+gap)-gap,x0=(W-total)/2,y0=(H-(rows*(s+gap)-gap))/2;const filled=Math.floor(t*4)%(rows*cols+1);
+    for(let r=0;r<rows;r++)for(let cI=0;cI<cols;cI++){const idx=r*cols+cI,x=x0+cI*(s+gap),y=y0+r*(s+gap);
+      cell(ctx,x,y,s,idx<filled?col.acc2:(idx===filled?col.gold:col.panel),col.border,idx<filled?(idx%9):"",idx<filled?"#04231a":col.muted,col);}
+    ctx.fillStyle=col.muted;ctx.font="11px system-ui";ctx.textAlign="center";ctx.fillText("filling dp[i][j] from subproblems",W/2,y0-8);},
+  greedy(ctx,W,H,t,col){const n=8;const bw=(W*0.78)/n,x0=W*0.11,base=H-26;const vals=[30,80,50,120,60,140,40,100];const picked=Math.floor(t*2)%n;
+    for(let i=0;i<n;i++){const x=x0+i*bw,h=vals[i]*0.9;ctx.fillStyle=i===picked?col.gold:col.panel;roundRect(ctx,x+2,base-h,bw-4,h,4);ctx.fill();ctx.strokeStyle=col.border;ctx.stroke();}
+    ctx.fillStyle=col.muted;ctx.font="11px system-ui";ctx.textAlign="center";ctx.fillText("pick best available each step",W/2,16);},
+  math(ctx,W,H,t,col){const v=Math.floor(t*2)%6;const seq=["n","n/2","×3+1","...","cycle?","→1"];const s=46,gap=14,total=seq.length*(s+gap)-gap,x0=(W-total)/2,y=H/2-s/2;
+    seq.forEach((k,i)=>{const x=x0+i*(s+gap);ctx.fillStyle=i===v?col.accent:col.panel;roundRect(ctx,x,y,s,s,8);ctx.fill();ctx.strokeStyle=col.border;ctx.stroke();
+      ctx.fillStyle=i===v?"#fff":col.muted;ctx.font="600 11px system-ui";ctx.textAlign="center";ctx.textBaseline="middle";ctx.fillText(k,x+s/2,y+s/2);
+      if(i<seq.length-1){ctx.fillStyle=col.muted;ctx.fillText("→",x+s+gap/2,y+s/2);}});
+    ctx.fillStyle=col.muted;ctx.font="11px system-ui";ctx.fillText("number transformation sequence",W/2,y-18);},
+};
+function Anim({pattern}){const ref=useRef(null);
+  useEffect(()=>{const cv=ref.current;if(!cv)return;const ctx=cv.getContext("2d");const DPR=window.devicePixelRatio||1;
+    function size(){cv.width=cv.clientWidth*DPR;cv.height=cv.clientHeight*DPR;ctx.setTransform(DPR,0,0,DPR,0,0);}size();
+    const W=()=>cv.clientWidth,H=()=>cv.clientHeight;const c=getComputedStyle(document.documentElement);
+    const col={accent:c.getPropertyValue("--accent").trim()||"#5b8cff",acc2:c.getPropertyValue("--accent2").trim()||"#34d399",
+      panel:c.getPropertyValue("--panel2").trim()||"#1b2435",border:c.getPropertyValue("--border").trim()||"#27324a",
+      text:c.getPropertyValue("--text").trim()||"#e8eef6",muted:c.getPropertyValue("--muted").trim()||"#93a1b5",
+      hard:c.getPropertyValue("--hard").trim()||"#f87171",gold:c.getPropertyValue("--gold").trim()||"#facc15"};
+    let t=0,raf;const draw=DRAWERS[pattern]||DRAWERS._default;
+    function loop(){ctx.clearRect(0,0,W(),H());draw(ctx,W(),H(),t,col);t+=0.016;raf=requestAnimationFrame(loop);}loop();
+    const ro=new ResizeObserver(size);ro.observe(cv);return()=>{cancelAnimationFrame(raf);ro.disconnect();};},[pattern]);
+  return(<div><canvas ref={ref} className="anim"></canvas><div className="animlabel">▶ {PATTERN_LABEL[pattern]||"Algorithm visualization"}</div></div>);}
+
+function fireConfetti(){let cv=document.querySelector("canvas.confetti");
+  if(!cv){cv=document.createElement("canvas");cv.className="confetti";document.body.appendChild(cv);}
+  const ctx=cv.getContext("2d");cv.width=innerWidth;cv.height=innerHeight;
+  const cols=["#5b8cff","#34d399","#facc15","#f87171","#a78bfa","#fb923c"];
+  const P=Array.from({length:140},()=>({x:innerWidth/2,y:innerHeight/3,vx:(Math.random()-.5)*14,vy:Math.random()*-12-4,g:.4,
+    s:Math.random()*7+4,c:cols[Math.floor(Math.random()*cols.length)],r:Math.random()*6,vr:(Math.random()-.5)*.4}));
+  let raf,frames=0;(function loop(){ctx.clearRect(0,0,cv.width,cv.height);frames++;
+    P.forEach(p=>{p.vy+=p.g;p.x+=p.vx;p.y+=p.vy;p.r+=p.vr;ctx.save();ctx.translate(p.x,p.y);ctx.rotate(p.r);ctx.fillStyle=p.c;ctx.fillRect(-p.s/2,-p.s/2,p.s,p.s);ctx.restore();});
+    if(frames<140)raf=requestAnimationFrame(loop);else{ctx.clearRect(0,0,cv.width,cv.height);cancelAnimationFrame(raf);}})();}
+
+const DIFF_TAG={easy:["t-easy","Easy"],med:["t-med","Med"],hard:["t-hard","Hard"]};
+
+function Problem({q,solved,note,onToggle,onNote}){
+  const [open,setOpen]=useState(false);const [revealed,setRevealed]=useState(0);const [n,setN]=useState(note||"");
+  const [tag,label]=DIFF_TAG[q.diff]||DIFF_TAG.med;
+  const lcUrl=q.slug?"https://leetcode.com/problems/"+q.slug+"/":"https://leetcode.com/problemset/?search="+encodeURIComponent(q.title);
+  return(<div>
+    <div className={"q"+(solved?" done":"")}>
+      <input type="checkbox" checked={!!solved} onChange={()=>onToggle(q.id)} />
+      <span className={"tag "+tag}>{label}</span>
+      <span className="title">{q.title}</span>
+      <button className="hintbtn" onClick={()=>setOpen(o=>!o)}>{open?"Hide":"Hints + Animation"}</button>
+      <a className="lc" href={lcUrl} target="_blank" rel="noopener">LeetCode ↗</a>
+    </div>
+    {open&&(<div className="panel">
+      <Anim pattern={q.pattern} />
+      <div className="hintreveal">
+        {q.hints.slice(0,revealed).map((h,i)=>(<div className="hintstep" key={i}>
+          <b>{["Pattern","Approach","Pseudo-code"][i]||"Hint"}:</b> {i===2?<code>{h}</code>:h}</div>))}
+        {revealed<q.hints.length
+          ? <button className="btn" onClick={()=>setRevealed(r=>r+1)}>💡 Reveal {revealed===0?"pattern hint":revealed===1?"approach":"pseudo-code"}</button>
+          : <span className="muted" style={{fontSize:12}}>All hints shown — now try it yourself.</span>}
+      </div>
+      <textarea className="note" placeholder="Your note: pattern learned, gotchas, time complexity…"
+        value={n} onChange={e=>setN(e.target.value)} onBlur={()=>onNote(q.id,n)} />
+    </div>)}
+  </div>);}
+
+function Week({wk,wi,isCurrent,defaultOpen,onToggle,onNote}){
+  const [open,setOpen]=useState(defaultOpen);
+  let tot=0,sol=0;wk.days.forEach(d=>d.q.forEach(q=>{tot++;if(STATE.solved[q.id])sol++;}));
+  return(<div className="week">
+    <div className="wkhead" onClick={()=>setOpen(o=>!o)}>
+      <span className="t">{wk.t}</span>{isCurrent&&<span className="cur">CURRENT</span>}
+      <span className="topic">{wk.topic}</span><span className="prog">{sol}/{tot} {open?"▴":"▾"}</span></div>
+    {open&&wk.days.map((day,di)=>(<div className="day" key={di}>
+      <div className="dayhead">{day.d} {day.n&&<span className="dnote">· {day.n}</span>}</div>
+      {day.q.map(q=><Problem key={q.id} q={q} solved={STATE.solved[q.id]} note={STATE.notes[q.id]} onToggle={onToggle} onNote={onNote} />)}
+    </div>))}
+  </div>);}
+
+function Badges({earned}){const got=new Set(Object.keys(earned||{}));
+  return(<div className="badges">{BADGE_DEFS.map(b=>(<div className={"badge"+(got.has(b.code)?" got":"")} key={b.code}>
+    <div className="e">{b.emoji}</div><div className="nm">{b.name}</div><div className="ds">{b.desc}</div></div>))}</div>);}
+
+function Charts({stats}){const lineRef=useRef(null),donutRef=useRef(null);const lc=useRef(null),dc=useRef(null);
+  useEffect(()=>{if(!window.Chart)return;const log=STATE.log;const days=Object.keys(log).sort();let cum=0;const data=days.map(d=>(cum+=log[d]));
+    if(lc.current)lc.current.destroy();
+    lc.current=new Chart(lineRef.current,{type:"line",data:{labels:days.length?days:["start"],datasets:[{label:"Problems solved (cumulative)",
+      data:data.length?data:[0],borderColor:"#5b8cff",backgroundColor:"rgba(91,140,255,.15)",fill:true,tension:.3,pointRadius:3}]},
+      options:{plugins:{legend:{labels:{color:"#93a1b5"}}},scales:{x:{ticks:{color:"#93a1b5"},grid:{color:"#27324a"}},y:{ticks:{color:"#93a1b5"},grid:{color:"#27324a"},beginAtZero:true}}}});
+    return()=>lc.current&&lc.current.destroy();},[stats]);
+  useEffect(()=>{if(!window.Chart)return;const d=stats.byDiff,td=stats.totalsByDiff;if(dc.current)dc.current.destroy();
+    dc.current=new Chart(donutRef.current,{type:"doughnut",data:{labels:["Easy "+d.easy+"/"+td.easy,"Medium "+d.med+"/"+td.med,"Hard "+d.hard+"/"+td.hard],
+      datasets:[{data:[d.easy,d.med,d.hard],backgroundColor:["#34d399","#fbbf24","#f87171"],borderColor:"#141a26",borderWidth:3}]},
+      options:{plugins:{legend:{position:"bottom",labels:{color:"#93a1b5",padding:14}}},cutout:"62%"}});
+    return()=>dc.current&&dc.current.destroy();},[stats]);
+  return(<div><div className="chartwrap"><h3>📈 Progress over time</h3><canvas ref={lineRef} height="110"></canvas></div>
+    <div className="chartwrap"><h3>🍩 Difficulty mix solved</h3><canvas ref={donutRef} height="150"></canvas></div></div>);}
+
+function TodayBanner({tick}){
+  let cw=WEEKS.findIndex(wk=>wk.days.some(d=>d.q.some(q=>!STATE.solved[q.id])));if(cw<0)cw=WEEKS.length-1;
+  const wk=WEEKS[cw];let dayLabel="",remaining=[];
+  for(const day of wk.days){const rem=day.q.filter(q=>!STATE.solved[q.id]);if(rem.length){dayLabel=day.d;remaining=rem;break;}}
+  return(<div className="banner"><b>{wk.t}: {wk.topic}</b><br/>
+    {remaining.length?<span>Today → <b>{dayLabel}</b>: {remaining.map((q,i)=>(<span key={q.id}>{i>0&&" · "}
+      <a href={q.slug?"https://leetcode.com/problems/"+q.slug+"/":"#"} target="_blank" rel="noopener">{q.title}</a></span>))}</span>
+      :<span>🎉 You've cleared everything available — legend.</span>}</div>);}
+
+function App(){
+  const [ready,setReady]=useState(false);const [tick,setTick]=useState(0);
+  const [stats,setStats]=useState(null);const [quote,setQuote]=useState("");const [tab,setTab]=useState("plan");const [toast,setToast]=useState(null);
+  const refresh=useCallback(()=>{setStats(computeStats());setTick(t=>t+1);},[]);
+  useEffect(()=>{(async()=>{await loadState();setStats(computeStats());setQuote(generateQuote(computeStats(),false));setReady(true);})();},[]);
+  const toggle=async(id)=>{const wasSolved=!!STATE.solved[id];const t=today();
+    if(wasSolved){delete STATE.solved[id];STATE.log[t]=Math.max(0,(STATE.log[t]||0)-1);}
+    else{STATE.solved[id]=true;STATE.log[t]=(STATE.log[t]||0)+1;}
+    const newly=checkBadges();await saveState();const s=computeStats();setStats(s);setTick(x=>x+1);
+    if(!wasSolved)setQuote(generateQuote(s,true));
+    if(newly.length){const def=BADGE_DEFS.find(b=>b.code===newly[0]);setToast({emoji:def.emoji,text:"Badge unlocked: "+def.name+"!"});fireConfetti();setTimeout(()=>setToast(null),4000);}
+    else if(!wasSolved&&s.todayCount===s.goal&&s.goal>0){setToast({emoji:"🎯",text:"Daily goal hit — "+s.goal+" done!"});fireConfetti();setTimeout(()=>setToast(null),4000);}};
+  const note=async(id,n)=>{STATE.notes[id]=n;await saveState();};
+  const setGoal=async(g)=>{STATE.goal=parseInt(g,10)||3;await saveState();setStats(computeStats());};
+  const resetAll=async()=>{if(confirm("Reset ALL progress? This cannot be undone.")){STATE={solved:{},notes:{},log:{},goal:STATE.goal,badges:{}};await saveState();refresh();}};
+
+  if(!ready||!stats)return(<div className="app"><p className="muted" style={{padding:40}}>Loading your trainer…</p></div>);
+  const pct=stats.total?Math.round(stats.solved/stats.total*100):0;
+  const xpPct=Math.min(100,Math.round(stats.levelInto/stats.levelNeed*100));
+  let cw=WEEKS.findIndex(wk=>wk.days.some(d=>d.q.some(q=>!STATE.solved[q.id])));if(cw<0)cw=WEEKS.length-1;
+  return(<div className="app">
+    <div className="head">
+      <div><h1>🚀 DSA in 90 Days</h1><div className="sub">Striver A2Z · basics → advanced · JavaScript</div></div>
+      <div className="lvlchip"><div className="lvlbadge">L{stats.level}</div>
+        <div className="xpbar"><div style={{fontSize:11,color:"var(--muted)"}}>{stats.xp} XP · {stats.levelInto}/{stats.levelNeed} to L{stats.level+1}</div>
+          <div className="xptrack"><div className="xpfill" style={{width:xpPct+"%"}}></div></div></div></div>
+    </div>
+    <div className="quote">💬 <span className="q">{quote}</span></div>
+    <div className="cards">
+      <div className="card"><div className="n">{stats.solved}/{stats.total}</div><div className="l">Solved</div></div>
+      <div className="card"><div className="n">{pct}%</div><div className="l">Complete</div>
+        <div className="xptrack" style={{marginTop:8}}><div className="xpfill" style={{width:pct+"%"}}></div></div></div>
+      <div className="card"><div className="n">{stats.streak} 🔥</div><div className="l">Day streak</div></div>
+      <div className="card"><div className="n">{stats.todayCount}/{stats.goal}</div><div className="l">Today's goal</div>
+        <div className="goalrow" style={{marginTop:6}}>goal:<input type="number" min="1" max="10" defaultValue={stats.goal} onBlur={e=>setGoal(e.target.value)} /></div></div>
+    </div>
+    <div className="tabs">
+      <div className={"tab"+(tab==="plan"?" on":"")} onClick={()=>setTab("plan")}>📅 Plan</div>
+      <div className={"tab"+(tab==="badges"?" on":"")} onClick={()=>setTab("badges")}>🏅 Badges ({Object.keys(STATE.badges).length}/{BADGE_DEFS.length})</div>
+      <div className={"tab"+(tab==="charts"?" on":"")} onClick={()=>setTab("charts")}>📊 Progress</div>
+      <div style={{flex:1}}></div>
+      <div className="tab" onClick={resetAll}>↺ Reset</div>
+    </div>
+    {tab==="plan"&&(<><TodayBanner tick={tick} />
+      {WEEKS.map((wk,wi)=>(<Week key={wi} wk={wk} wi={wi} isCurrent={wi===cw} defaultOpen={wi===cw} onToggle={toggle} onNote={note} />))}</>)}
+    {tab==="badges"&&<Badges earned={STATE.badges} />}
+    {tab==="charts"&&<Charts stats={stats} />}
+    {toast&&<div className="toast"><span style={{fontSize:24}}>{toast.emoji}</span><b>{toast.text}</b></div>}
+  </div>);}
+
+ReactDOM.createRoot(document.getElementById("root")).render(<App/>);
+</script>
+</body>
+</html>
